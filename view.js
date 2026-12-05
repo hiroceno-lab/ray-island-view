@@ -1,0 +1,177 @@
+import { createShimaRei } from './lib/shimaRei.js';
+import { buildKurouModel } from './lib/kurouModel.js';
+import { createKurouMotion } from './kurouMotion.js';
+import { createHome } from './lib/home.js';
+import { createCave } from './lib/cave.js';
+import { createCloud } from './lib/cloud.js';
+import { expandTrack, stateAt, reiWalkingDistance, updateDownNote } from './playback.js';
+import { createItemMesh } from './itemMesh.js';
+import { makeGroundTool, makeWornTool } from './toolVisual.js';
+import { createBubble } from './bubble.js';
+import { createViewerHum } from './hum.js';
+
+const island = window.RayIsland;
+if (island) {
+  try {
+  const T = island.THREE, status = document.getElementById('view-status'), downNote = document.getElementById('down-note');
+  const viewerHum = createViewerHum(window, document);
+  island.mind = { inside: false, sleepingIndoors: false, quietSec: 0 };
+  const areas = { home: createHome(island), cave: createCave(island), cloud: createCloud(island) };
+  island.scene.add(areas.cave.group, areas.cloud.group);
+  Object.values(island.toolProps).forEach((mesh) => { mesh.visible = false; });
+  const rei = createShimaRei({ THREE: T, scale: 0.26 });
+  rei.object3d.traverse((o) => o.layers.set(1));
+  island.ray.add(rei.object3d);
+  const reiHeight = new T.Box3().setFromObject(rei.object3d).getSize(new T.Vector3()).y;
+  const bubble = createBubble(document);
+  const bubbleHead = new T.Vector3();
+  island.setRayFocus(reiHeight * 3, reiHeight * 0.31);
+  const catCfg = { size: { length: 0.4, height: 0.22 }, color: '#15151b', eyeColor: '#f2e56a', eyeSize: 0.015, breathAmp: 0.035,
+    eyeGlow: 2.4, curlSec: 1.2, eyeSec: 0.5, breathSec: 3.4, stepLength: 0.1,
+    noticeCameraDist: 12, releaseFactor: 1.3, stareTurnSec: 0.6, stareEyeBoost: 1.4 };
+  const cat = buildKurouModel(T, island.fn.col, catCfg);
+  const updateCat = createKurouMotion(cat, island.camera, catCfg);
+  island.scene.add(cat.root);
+  let samples = [], definitions = {}, visualKey = '', elapsed = 0, lastArea = '', lastMood = -1, lastWater = null;
+  const sky = document.createElement('div'); sky.className = 'sky area';
+  document.querySelector('.sky.dusk').after(sky);
+  const nightSky = 'radial-gradient(60vmax 45vmax at 78% 14%,rgba(190,205,255,.28),rgba(190,205,255,0) 60%),linear-gradient(180deg,#0a0f2c 0%,#18214e 52%,#2e3268 82%,#3d3a70 100%)';
+  const smooth = (v) => { const x = Math.max(0, Math.min(1, v)); return x * x * (3 - 2 * x); };
+  const gems = [], tools = [], held = [];
+  const itemMesh = (id, kind) => createItemMesh(T, island.fn.col, definitions, id, kind);
+  function clear(list) {
+    for (const entry of list) {
+      const mesh = entry.mesh || entry;
+      mesh.parent?.remove(mesh);
+      if (entry.borrowed) continue;
+      mesh.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
+    }
+    list.length = 0;
+  }
+  function placeItems(sample) {
+    const night = sample.p >= .60;
+    const key = JSON.stringify([sample.gt, sample.dt, sample.tools, sample.c, sample.n, sample.hand, night]);
+    if (key === visualKey) return;
+    visualKey = key; clear(gems); clear(tools); clear(held);
+    for (const [id, area, x, z] of sample.gt || []) {
+      const at = areas[area]; if (!at) continue;
+      const mesh = itemMesh(id, 'treasure'); at.group.add(mesh);
+      mesh.position.set(x, at.terrain.groundY(x, z) + .2, z); gems.push(mesh);
+    }
+    for (const [id, slot] of sample.dt || []) {
+      const mesh = itemMesh(id, 'treasure'), d = areas.home.display;
+      const ring = slot < 6 ? [.42, 6, 0] : slot < 16 ? [.78, 10, 6] : [1.35, 14, 16];
+      const a = ((slot - ring[2]) % ring[1]) / ring[1] * Math.PI * 2 + ring[0] * 2;
+      mesh.position.set(d.pos[0] + Math.cos(a) * ring[0], d.y + (slot < 16 ? .18 : .06), d.pos[1] + Math.sin(a) * ring[0]);
+      areas.home.group.add(mesh); gems.push(mesh);
+    }
+    for (const [id, area, x, z] of sample.tools || []) {
+      const at = areas[area]; if (!at) continue;
+      const entry = makeGroundTool(T, island.fn.col, id, island.toolProps, night);
+      const { mesh, height } = entry; at.group.add(mesh);
+      mesh.position.set(x, at.terrain.groundY(x, z) + height, z); mesh.visible = true; tools.push(entry);
+    }
+    if (sample.c) { const mesh = itemMesh(sample.c, 'treasure'); island.ray.add(mesh); mesh.position.set(.34, .25, 0); held.push(mesh); }
+    for (const [id, parent, slot] of [[sample.n, rei.neck, 'neck'], [sample.hand, rei.hand, 'hand']]) {
+      if (!id || !parent) continue;
+      const mesh = makeWornTool(T, island.fn.col, id, slot, rei.object3d.scale.x, night);
+      parent.add(mesh); held.push(mesh);
+    }
+  }
+  // Rain is a visual effect driven solely by the recorded boolean.
+  const rainGeo = new T.BufferGeometry(), rainPos = new Float32Array(240 * 6);
+  rainGeo.setAttribute('position', new T.BufferAttribute(rainPos, 3));
+  const rain = new T.LineSegments(rainGeo, new T.LineBasicMaterial({ color: island.fn.col('#b9d8ed'), transparent: true, opacity: .45 }));
+  areas.home.group.add(rain);
+  const saucer = new T.Group();
+  const hull = new T.Mesh(new T.CylinderGeometry(.46, 1, .22, 8), island.fn.mat('#e9edf3'));
+  const under = new T.Mesh(new T.CylinderGeometry(1, .5, .16, 8), island.fn.mat('#aab3c5'));
+  under.position.y = -.12; saucer.add(hull, under); saucer.scale.setScalar(1.1); areas.home.group.add(saucer);
+  function apply(sample, dt, motion) {
+    const area = areas[sample.a] ? sample.a : 'home';
+    if (area !== lastArea) { lastArea = area; island.setView(areas[area].view); island.setGround(areas[area].terrain.groundY); island.requestShadow(); }
+    for (const [id, value] of Object.entries(areas)) value.group.visible = id === area;
+    island.ray.position.set(...sample.rei);
+    rei.object3d.rotation.y = sample.y;
+    rei.object3d.visible = !sample.in;
+    rei.walk(reiWalkingDistance(sample, motion, dt));
+    rei.setSleep(sample.st === 'sleep');
+    rei.update(dt, elapsed, island.camera);
+    if (sample.f && sample.st !== 'down' && sample.dark < 1) {
+      rei.headPosition(bubbleHead);
+      bubble.update(sample.f, bubbleHead, island.camera, island.renderer.domElement);
+    } else bubble.hide();
+    cat.root.position.set(...sample.k);
+    cat.root.visible = area === 'home' || sample.ks === 'cloud';
+    updateCat(sample, dt, motion.kurouSpeed || 0, elapsed);
+    const phase = sample.p, mood = phase >= .93 ? 1 - smooth((phase - .93) / .07) : smooth((phase - .45) / .105);
+    const night = phase >= .93 ? 1 - smooth((phase - .93) / .07) : smooth((phase - .6) / .08);
+    if (Math.abs(mood - lastMood) > .15) island.requestShadow();
+    lastMood = mood; island.setMood(mood); document.body.dataset.mood = mood > .5 || night > .5 ? 'dusk' : 'morning';
+    if (area === 'cave') {
+      sky.style.background = areas.cave.lighting.sky; sky.style.opacity = '1';
+      island.lights.hemi.color.copy(island.fn.col(0x7a6bb0)); island.lights.hemi.groundColor.copy(island.fn.col(0x1c1628)); island.lights.hemi.intensity = .42;
+      island.lights.sun.color.copy(island.fn.col(0x8fb0ff)); island.lights.sun.intensity = .24;
+      island.lights.fill.intensity = .08; island.lights.ray.intensity = 2.6;
+    } else {
+      sky.style.background = nightSky; sky.style.opacity = String(night);
+      island.lights.hemi.color.lerp(island.fn.col(0x2a3a7a), night);
+      island.lights.hemi.groundColor.lerp(island.fn.col(0x1a1c3a), night);
+      island.lights.hemi.intensity += (.34 - island.lights.hemi.intensity) * night;
+      island.lights.sun.color.lerp(island.fn.col(0x9db4ff), night);
+      island.lights.sun.intensity += (.3 - island.lights.sun.intensity) * night;
+      island.lights.fill.intensity = .28 + (.1 - .28) * night;
+      island.lights.ray.intensity += (2.8 - island.lights.ray.intensity) * night;
+    }
+    if (lastWater !== sample.h) { island.setWaterRise(sample.h); lastWater = sample.h; }
+    island.setDarkness(sample.dark, 1);
+    viewerHum.sync(sample);
+    island.mind.inside = !!sample.in;
+    island.mind.sleepingIndoors = !!sample.in && sample.st === 'sleep';
+    rain.visible = !!sample.r && area === 'home';
+    if (rain.visible) {
+      for (let i = 0; i < 240; i++) { const n = i * 6, x = ((i * 47) % 230) / 10 - 11.5, z = ((i * 83) % 230) / 10 - 11.5, y = (i * 1.71 - elapsed * 6) % 9;
+        rainPos[n] = x; rainPos[n + 1] = y; rainPos[n + 2] = z; rainPos[n + 3] = x + .08; rainPos[n + 4] = y + .4; rainPos[n + 5] = z; }
+      rainGeo.attributes.position.needsUpdate = true;
+    }
+    saucer.visible = area === 'home' && !['idle', 'resetWait'].includes(sample.u);
+    if (saucer.visible) { const ring = areas.home.skyRing, progress = sample.u === 'appearing' ? sample.up : sample.u === 'leaving' ? 1 - sample.up : 1;
+      saucer.position.set(ring.pos[0], ring.y + 5.5 + (1 - progress) * 13 + .14 * Math.sin(elapsed), ring.pos[1]);
+      saucer.rotation.y = elapsed * .12; ring.setBeam(progress); } else areas.home.skyRing.setBeam(0);
+    placeItems(sample);
+    areas[area].update?.(elapsed, dt);
+  }
+  let failed = false;
+  function fail(error) {
+    if (failed) return;
+    failed = true;
+    island.setFrame(() => {});
+    window.showViewFailure(error);
+  }
+  async function reload() {
+    if (failed) return;
+    let response;
+    try {
+      response = await fetch(`track.json?at=${Date.now()}`, { cache: 'no-store' });
+      if (!response.ok) throw new Error('track unavailable');
+    } catch (_) { if (!samples.length) status.textContent = '島は少しお休み中'; return; }
+    try {
+      const next = expandTrack(await response.json());
+      if (!next.length) throw new Error('empty track');
+      samples = next;
+    } catch (error) { fail(error); }
+  }
+  fetch('treasure-defs.json').then((r) => r.json()).then((list) => { definitions = Object.fromEntries(list.map((item) => [item.id, item])); visualKey = ''; }).catch(() => {});
+  reload(); setInterval(reload, 5 * 60 * 1000);
+  island.setFrame((dt) => {
+    if (failed) return;
+    try {
+      elapsed += dt; const current = stateAt(samples, Date.now() / 1000);
+      status.textContent = current.status;
+      updateDownNote(downNote, current);
+      if (current.sample) apply(current.sample, dt, current); else bubble.hide();
+    } catch (error) { fail(error); }
+  });
+  window.viewStartupReady?.();
+  } catch (error) { window.showViewFailure(error); }
+} else window.showViewFailure(new Error('RayIsland unavailable'));
